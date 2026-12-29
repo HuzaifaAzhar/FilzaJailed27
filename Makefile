@@ -14,6 +14,11 @@ FilzaApplySandboxExt_FILES += kexploit/kexploit_opa334.m kexploit/krw.m kexploit
 # --- utils ---
 FilzaApplySandboxExt_FILES += utils/file.c utils/hexdump.c utils/process.c
 
+# --- FJ WebDAV (standalone in-process WebDAV server) ---
+# Written for ARC, like the Terminus sources; the rest of the tweak is MRC.
+FilzaApplySandboxExt_FILES += FJWebDAV.m
+FJWebDAV.m_CFLAGS = -fobjc-arc
+
 # --- kpf ---
 FilzaApplySandboxExt_FILES += kpf/patchfinder.m
 

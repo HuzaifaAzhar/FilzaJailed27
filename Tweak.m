@@ -8,6 +8,7 @@
 #include "sandbox_escape.h"
 #include "apfs_own.h"
 #include "terminus_bridge.h"
+#import "FJWebDAV.h"
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -1615,6 +1616,27 @@ static void installDenialHooks(void) {
 
 #pragma mark - Hook Installation
 
+// Runtime start/stop of the standalone WebDAV server via Darwin notifications,
+// so it can be toggled without restarting Filza and without touching Filza's
+// own (root-helper-dependent) WebDAV. Post with e.g. `notifyutil -p`:
+//   com.filza.fjwebdav.start / com.filza.fjwebdav.stop
+static void fjWebDAVDarwinCallback(CFNotificationCenterRef center, void *observer,
+                                   CFStringRef name, const void *object,
+                                   CFDictionaryRef userInfo) {
+    if (CFStringCompare(name, CFSTR("com.filza.fjwebdav.start"), 0) == kCFCompareEqualTo)
+        FJWebDAVStart();
+    else if (CFStringCompare(name, CFSTR("com.filza.fjwebdav.stop"), 0) == kCFCompareEqualTo)
+        FJWebDAVStop();
+}
+
+static void installWebDAVToggle(void) {
+    CFNotificationCenterRef c = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterAddObserver(c, NULL, fjWebDAVDarwinCallback,
+        CFSTR("com.filza.fjwebdav.start"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(c, NULL, fjWebDAVDarwinCallback,
+        CFSTR("com.filza.fjwebdav.stop"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+}
+
 static void installHooks(void) {
     if (!g_chowned_apps) g_chowned_apps = [NSMutableSet new];
     if (!g_chown_queue) g_chown_queue = dispatch_queue_create("com.filza.autochown", DISPATCH_QUEUE_SERIAL);
@@ -1717,6 +1739,7 @@ static void installHooks(void) {
         }
     }
     installDenialHooks();
+    installWebDAVToggle();
     NSLog(@"[Tweak] All hooks installed");
 }
 
@@ -2241,6 +2264,7 @@ __attribute__((constructor)) void TweakInit(void) {
     if (fd >= 0) {
         close(fd); unlink("/var/mobile/.sbx_check");
         NSLog(@"[Tweak] Sandbox already escaped");
+        FJWebDAVMaybeAutostart();
         return;
     }
 
@@ -2253,6 +2277,7 @@ __attribute__((constructor)) void TweakInit(void) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             runOwnershipSelfTest();
         });
+        FJWebDAVMaybeAutostart();
         return;
     }
 
@@ -2265,6 +2290,7 @@ __attribute__((constructor)) void TweakInit(void) {
             g_own_active = terminus_os_supported();
             own_window_install();
             runOwnershipSelfTest();
+            FJWebDAVMaybeAutostart();
             dispatch_async(dispatch_get_main_queue(), ^{
                 for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
                     if (![scene isKindOfClass:UIWindowScene.class]) continue;
