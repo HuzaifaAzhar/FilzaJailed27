@@ -27,6 +27,14 @@ on:
         description: "Exact asset filename of the .ipa in that release (optional)"
         required: false
         default: ""
+      source_repo:
+        description: "Fallback owner/repo to pull the IPA from when no URL/tag is given"
+        required: false
+        default: "34306/FilzaJailed27"
+      source_tag:
+        description: "Release tag in source_repo (empty = latest)"
+        required: false
+        default: ""
       output_tag:
         description: "Release tag to publish the rebuilt jailed IPA to (created if missing)"
         required: false
@@ -84,22 +92,36 @@ jobs:
           if [ -z "$URL" ] && [ -z "$TAG" ] && [ "${{ github.event_name }}" = "release" ]; then
             TAG="${{ github.event.release.tag_name }}"
           fi
+          SRC="${{ github.event.inputs.source_repo }}"
+          SRC_TAG="${{ github.event.inputs.source_tag }}"
+          [ -z "$SRC" ] && SRC="34306/FilzaJailed27"
           mkdir -p base
           if [ -n "$URL" ]; then
             echo "Downloading IPA from URL"
             curl -fsSL "$URL" -o base/input.ipa
           elif [ -n "$TAG" ]; then
+            # Asset on a release in THIS repo.
             if [ -z "$ASSET" ]; then
               ASSET="$(gh release view "$TAG" --json assets \
                 --jq '.assets[].name | select(test("(?i)\\.ipa$"))' | head -n1)"
               test -n "$ASSET"
             fi
-            echo "Downloading '$ASSET' from release $TAG"
+            echo "Downloading '$ASSET' from release $TAG (this repo)"
             gh release download "$TAG" -p "$ASSET" -D base
             mv base/*.ipa base/input.ipa
           else
-            echo "No IPA URL or release tag provided." >&2
-            exit 1
+            # Fallback: pull the IPA from the source repo's release (public).
+            if [ -n "$SRC_TAG" ]; then
+              API="repos/$SRC/releases/tags/$SRC_TAG"
+            else
+              API="repos/$SRC/releases/latest"
+            fi
+            echo "Resolving IPA from $SRC ($API)"
+            IPA_URL="$(gh api "$API" \
+              --jq '.assets[] | select(.name|test("(?i)\\.ipa$")) | .browser_download_url' | head -n1)"
+            test -n "$IPA_URL"
+            echo "Downloading $IPA_URL"
+            curl -fsSL "$IPA_URL" -o base/input.ipa
           fi
           ls -la base
 
