@@ -61,7 +61,7 @@ jobs:
         run: |
           brew install ldid make
           echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
-          pip3 install --quiet "lief>=0.14"
+          pip3 install --break-system-packages --quiet "lief>=0.14"
 
       - name: Set up Theos
         run: |
