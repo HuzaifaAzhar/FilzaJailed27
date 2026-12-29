@@ -26,6 +26,9 @@
 #import <stdlib.h>
 #import <string.h>
 #import <time.h>
+#import <UIKit/UIKit.h>
+#import <ifaddrs.h>
+#import <net/if.h>
 
 #pragma mark - Globals / configuration
 
@@ -678,6 +681,89 @@ static void *fj_acceptLoop(void *arg) {
     return NULL;
 }
 
+#pragma mark - Defaults, device IP, and the "enabled" popup
+
+static NSString *fj_configPath(void) {
+    NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    return docs ? [docs stringByAppendingPathComponent:@"webdav.plist"] : nil;
+}
+
+// A per-device random password (avoids a shared hard-coded default that anyone
+// on the LAN would know). Ambiguous characters are left out.
+static NSString *fj_randomPassword(void) {
+    static const char *al = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    uint32_t n = (uint32_t)strlen(al);
+    NSMutableString *s = [NSMutableString string];
+    for (int i = 0; i < 12; i++) [s appendFormat:@"%c", al[arc4random_uniform(n)]];
+    return s;
+}
+
+// Write a default webdav.plist on first run so the server works out of the box.
+// Only writes when nothing is configured yet (no plist and no NSUserDefaults
+// credentials), so it never overwrites the user's own settings.
+static void fj_provisionDefaults(void) {
+    NSString *path = fj_configPath();
+    if (!path) return;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([[ud stringForKey:@"FJWebDAVUsername"] length] &&
+        [[ud stringForKey:@"FJWebDAVPassword"] length]) return;
+    NSDictionary *def = @{ @"Enabled": @YES, @"Username": @"filza",
+                           @"Password": fj_randomPassword(), @"Port": @8080,
+                           @"Root": @"/", @"LoopbackOnly": @NO };
+    [def writeToFile:path atomically:YES];
+    NSLog(@"[FJWebDAV] wrote default settings to %@", path);
+}
+
+// Primary non-loopback IPv4 address (prefers en0 / Wi-Fi) for display.
+static NSString *fj_primaryIPv4(void) {
+    struct ifaddrs *ifs = NULL, *p;
+    NSString *res = nil;
+    if (getifaddrs(&ifs) == 0) {
+        for (p = ifs; p; p = p->ifa_next) {
+            if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+            if (!(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK)) continue;
+            char ip[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &((struct sockaddr_in *)p->ifa_addr)->sin_addr, ip, sizeof(ip));
+            NSString *name = @(p->ifa_name);
+            if ([name isEqualToString:@"en0"]) { res = @(ip); break; }
+            if (!res) res = @(ip);
+        }
+        freeifaddrs(ifs);
+    }
+    return res ?: @"<device-ip>";
+}
+
+// Present the connection details once the listener is up. Retries until a key
+// window exists (the server can start before UIKit is ready).
+static void fj_presentInfoPopup(NSString *message, int tries) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *key = nil;
+        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+            if (![sc isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *w in ((UIWindowScene *)sc).windows)
+                if (w.isKeyWindow) { key = w; break; }
+            if (key) break;
+        }
+        UIViewController *top = key.rootViewController;
+        while (top.presentedViewController) top = top.presentedViewController;
+        BOOL busy = top && (top.isBeingPresented || top.isBeingDismissed);
+        if (!key || !top || busy) {
+            if (tries < 15)
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                               dispatch_get_main_queue(), ^{ fj_presentInfoPopup(message, tries + 1); });
+            return;
+        }
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"WebDAV enabled"
+                                                                  message:message
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"Copy" style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *x) { UIPasteboard.generalPasteboard.string = message; }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+        [top presentViewController:a animated:YES completion:nil];
+    });
+}
+
 static BOOL fj_loadConfig(NSError **error) {
     NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
     NSDictionary *plist = nil;
@@ -738,6 +824,7 @@ static BOOL fj_loadConfig(NSError **error) {
                 @{ NSLocalizedDescriptionKey: @"Already running." }];
             return NO;
         }
+        fj_provisionDefaults();            // first-run defaults so it just works
         if (!fj_loadConfig(error)) return NO;
 
         if (!gConnQueue)
@@ -779,6 +866,12 @@ static BOOL fj_loadConfig(NSError **error) {
         pthread_detach(gAcceptTid);
         NSLog(@"[FJWebDAV] listening on %@:%ld root=%@",
               gLoopback ? @"127.0.0.1" : @"0.0.0.0", (long)gPort, gRootPath);
+
+        // "Enabled and working" popup with the connection details.
+        NSString *msg = [NSString stringWithFormat:
+            @"Connect from your computer:\n\nURL:  http://%@:%ld/\nUser:  %@\nPassword:  %@",
+            gLoopback ? @"127.0.0.1" : fj_primaryIPv4(), (long)gPort, gUsername, gPassword];
+        fj_presentInfoPopup(msg, 0);
         return YES;
     }
 }
@@ -805,6 +898,7 @@ static BOOL fj_loadConfig(NSError **error) {
 
 void FJWebDAVMaybeAutostart(void) {
     @autoreleasepool {
+        fj_provisionDefaults();            // first run: write defaults (Enabled=YES)
         NSError *cfgErr = nil;
         if (!fj_loadConfig(&cfgErr)) {
             // Missing creds just means "stay off" — not an error worth shouting.
